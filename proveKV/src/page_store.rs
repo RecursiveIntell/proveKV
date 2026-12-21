@@ -36,9 +36,24 @@ impl PageStore {
         &self.root
     }
 
-    /// Build a path for a page file identified by its payload digest.
+    /// Build a path from an already validated canonical payload digest.
+    /// This is a legacy path constructor, not a validator; all PageStore I/O
+    /// methods check the digest before touching the filesystem.
     pub fn page_path(&self, payload_digest: &str) -> PathBuf {
         self.root.join(format!("{}.page", payload_digest))
+    }
+
+    fn checked_page_path(&self, payload_digest: &str) -> Result<PathBuf> {
+        if payload_digest.len() != 64
+            || !payload_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ProveKvError::CorruptPayload(
+                "page digest must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        Ok(self.page_path(payload_digest))
     }
 
     /// Build a temporary path used during atomic write.
@@ -67,7 +82,7 @@ impl PageStore {
             });
         }
 
-        let dest = self.page_path(&header.payload_digest);
+        let dest = self.checked_page_path(&header.payload_digest)?;
         let tmp = self.temp_path(&header.payload_digest);
 
         // Clean up any stale temp file.
@@ -100,7 +115,7 @@ impl PageStore {
     /// `PageHeader::validate()` is applied, plus the payload digest is
     /// recomputed and compared.
     pub fn read_page(&self, payload_digest: &str) -> Result<(PageHeader, Vec<u8>)> {
-        let path = self.page_path(payload_digest);
+        let path = self.checked_page_path(payload_digest)?;
         let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
 
@@ -140,6 +155,12 @@ impl PageStore {
 
         let header: PageHeader = serde_json::from_slice(&header_buf)?;
         header.validate()?;
+        if header.payload_digest != payload_digest {
+            return Err(ProveKvError::DigestMismatch {
+                expected: payload_digest.to_owned(),
+                got: header.payload_digest,
+            });
+        }
 
         // Read payload.
         let mut payload = Vec::with_capacity(header.payload_len as usize);
@@ -165,14 +186,15 @@ impl PageStore {
         Ok((header, payload))
     }
 
-    /// Check whether a page exists on disk.
+    /// Check whether a page exists on disk. Invalid digest names are absent.
     pub fn page_exists(&self, payload_digest: &str) -> bool {
-        self.page_path(payload_digest).is_file()
+        self.checked_page_path(payload_digest)
+            .is_ok_and(|path| path.is_file())
     }
 
     /// Delete a page by payload digest. Returns true if it existed.
     pub fn delete_page(&self, payload_digest: &str) -> Result<bool> {
-        let path = self.page_path(payload_digest);
+        let path = self.checked_page_path(payload_digest)?;
         if path.is_file() {
             fs::remove_file(&path)?;
             Ok(true)
@@ -224,6 +246,68 @@ mod tests {
         let (read_header, read_payload) = store.read_page(&header.payload_digest).unwrap();
         assert_eq!(header.payload_digest, read_header.payload_digest);
         assert_eq!(payload, read_payload);
+    }
+
+    #[test]
+    fn page_operations_reject_noncanonical_digest_paths() {
+        let (outer, dir) = temp_store();
+        let payload = [42u8; 4];
+        let header = build_page_header(
+            "full_attn_k",
+            &[1],
+            "float32",
+            b'l',
+            "sha256:model",
+            "sha256:layout",
+            0,
+            1,
+            "raw_exact",
+            &payload,
+        )
+        .unwrap();
+        let outer_path = outer.write_page(&header, &payload).unwrap();
+        let nested = PageStore::open(dir.join("nested")).unwrap();
+        let traversal = format!("../{}", header.payload_digest);
+
+        for invalid in [traversal, "A".repeat(64), "a".repeat(63), String::new()] {
+            assert!(!nested.page_exists(&invalid));
+            assert!(nested.read_page(&invalid).is_err());
+            assert!(nested.delete_page(&invalid).is_err());
+        }
+        assert!(outer_path.is_file());
+        assert_eq!(
+            outer.read_page(&header.payload_digest).unwrap().1.as_slice(),
+            payload.as_slice()
+        );
+    }
+
+    #[test]
+    fn read_rejects_page_under_another_valid_digest_name() {
+        let (store, _dir) = temp_store();
+        let payload = [42u8; 4];
+        let header = build_page_header(
+            "full_attn_k",
+            &[1],
+            "float32",
+            b'l',
+            "sha256:model",
+            "sha256:layout",
+            0,
+            1,
+            "raw_exact",
+            &payload,
+        )
+        .unwrap();
+        let source = store.write_page(&header, &payload).unwrap();
+        let alias = "0".repeat(64);
+        assert_ne!(alias, header.payload_digest);
+        fs::copy(source, store.page_path(&alias)).unwrap();
+
+        assert!(matches!(
+            store.read_page(&alias),
+            Err(ProveKvError::DigestMismatch { expected, got })
+                if expected == alias && got == header.payload_digest
+        ));
     }
 
     #[test]

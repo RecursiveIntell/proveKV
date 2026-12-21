@@ -222,6 +222,25 @@ mod tests {
     }
 
     #[test]
+    fn gc_does_not_remove_files_named_by_noncanonical_page_refs() {
+        let mut store = temp_store();
+        let outside = store.page_store.root().parent().unwrap().join("outside.page");
+        std::fs::write(&outside, b"unrelated file").unwrap();
+
+        let mut manifest = sample_manifest("malformed");
+        manifest.page_refs = vec![HybridPageRef {
+            page_id: "malformed".into(),
+            digest: "../outside".into(),
+        }];
+        let state = store.commit_root(manifest).unwrap();
+        store.release(&state).unwrap();
+
+        let report = collect(&mut store).unwrap();
+        assert!(report.collected_pages.is_empty());
+        assert_eq!(std::fs::read(&outside).unwrap().as_slice(), b"unrelated file");
+    }
+
+    #[test]
     fn gc_retains_released_state_with_active_lease() {
         let mut store = temp_store();
         let root = store.commit_root(sample_manifest("leased")).unwrap();
