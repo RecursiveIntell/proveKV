@@ -1,0 +1,25 @@
+name: proveKV Linux tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provekv-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain identity
+        run: |
+          rustc --version
+          cargo --version
+      - name: proveKV library and integration tests
+        run: cargo test --locked -p provekv --lib --tests
