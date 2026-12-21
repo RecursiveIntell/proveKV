@@ -58,6 +58,18 @@ pub fn collect(store: &mut StateStore) -> Result<GcReport> {
 
     report.retained_states = reachable.len();
 
+    // Pages are shared by reference across manifests. Mark every page owned
+    // by a retained state before deleting anything: reachability of the
+    // state being swept alone says nothing about reachability of its pages.
+    let mut retained_pages = HashSet::new();
+    for id_str in &reachable {
+        if let Some(node) = store.get(&crate::state_id::HybridStateId(id_str.clone())) {
+            for page_ref in &node.manifest.page_refs {
+                retained_pages.insert(page_ref.digest.clone());
+            }
+        }
+    }
+
     // Collect unreachable released states with no active leases.
     let all_ids: Vec<String> = store
         .state_ids()
@@ -73,9 +85,11 @@ pub fn collect(store: &mut StateStore) -> Result<GcReport> {
         let node = store.get(&crate::state_id::HybridStateId(id_str.clone()));
         if let Some(node) = node {
             if node.released && node.active_leases.is_empty() {
-                // Collect pages referenced by this state.
+                // Collect only pages not referenced by any retained state.
                 for page_ref in &node.manifest.page_refs {
-                    if store.page_store.page_exists(&page_ref.digest) {
+                    if !retained_pages.contains(&page_ref.digest)
+                        && store.page_store.page_exists(&page_ref.digest)
+                    {
                         store.page_store.delete_page(&page_ref.digest)?;
                         report.collected_pages.push(page_ref.digest.clone());
                     }
@@ -157,6 +171,54 @@ mod tests {
 
         let report = collect(&mut store).unwrap();
         assert!(report.collected_states.contains(&root.as_str().to_string()));
+    }
+
+    #[test]
+    fn gc_preserves_shared_pages_referenced_by_retained_states() {
+        let mut store = temp_store();
+        let shared_payload = [1, 2, 3, 4];
+        let exclusive_payload = [5, 6, 7, 8];
+        let write = |payload: &[u8]| {
+            let header = build_page_header(
+                "full_attn_k",
+                &[1],
+                "float32",
+                b'l',
+                "sha256:model",
+                "sha256:layout",
+                0,
+                1,
+                "raw_exact",
+                payload,
+            )
+            .unwrap();
+            store.page_store.write_page(&header, payload).unwrap();
+            HybridPageRef {
+                page_id: header.payload_digest.clone(),
+                digest: header.payload_digest,
+            }
+        };
+        let shared_page = write(&shared_payload);
+        let exclusive_page = write(&exclusive_payload);
+
+        let mut retained = sample_manifest("retained");
+        retained.page_refs = vec![shared_page.clone()];
+        let retained_id = store.commit_root(retained).unwrap();
+
+        let mut released = sample_manifest("released");
+        released.page_refs = vec![shared_page.clone(), exclusive_page.clone()];
+        let released_id = store.commit_root(released).unwrap();
+        store.release(&released_id).unwrap();
+
+        let report = collect(&mut store).unwrap();
+        assert!(store.contains(&retained_id));
+        assert!(report
+            .collected_states
+            .contains(&released_id.as_str().to_string()));
+        assert_eq!(report.collected_pages, vec![exclusive_page.digest.clone()]);
+        assert!(!store.page_store.page_exists(&exclusive_page.digest));
+        let (_, payload) = store.page_store.read_page(&shared_page.digest).unwrap();
+        assert_eq!(payload.as_slice(), shared_payload.as_slice());
     }
 
     #[test]
