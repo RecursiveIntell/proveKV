@@ -62,8 +62,8 @@ pub struct PageHeader {
     pub payload_len: u64,
     /// BLAKE3 digest of the payload bytes.
     pub payload_digest: String,
-    /// BLAKE3 digest of all header fields (payload_len bytes of zeros
-    /// substituted for the payload digest during computation).
+    /// BLAKE3 digest of the canonical header with both digest fields
+    /// replaced by 64 zero characters during computation.
     pub header_digest: String,
 }
 
@@ -168,6 +168,17 @@ impl PageHeader {
                 "header_len {} exceeds max {}",
                 self.header_len, MAX_HEADER_BYTES
             )));
+        }
+
+        // Check the stored metadata checksum, not just its length. The
+        // payload digest is validated separately against actual payload bytes.
+        let digest_input = header_to_digest_input(self)?;
+        let actual_digest = blake3::hash(&digest_input).to_hex().to_string();
+        if actual_digest != self.header_digest {
+            return Err(ProveKvError::DigestMismatch {
+                expected: self.header_digest.clone(),
+                got: actual_digest,
+            });
         }
 
         Ok(())
@@ -471,6 +482,28 @@ mod tests {
         .unwrap();
         assert_eq!(h1.header_digest, h2.header_digest);
         assert_eq!(h1.payload_digest, h2.payload_digest);
+    }
+
+    #[test]
+    fn header_digest_rejects_changed_valid_metadata() {
+        let mut header = build_page_header(
+            "full_attn_k",
+            &[1],
+            "float32",
+            b'l',
+            "sha256:model",
+            "sha256:layout",
+            0,
+            1,
+            "raw_exact",
+            &[0u8; 4],
+        )
+        .unwrap();
+        header.component_kind = "full_attn_v".into();
+        assert!(matches!(
+            header.validate(),
+            Err(ProveKvError::DigestMismatch { .. })
+        ));
     }
 
     #[test]

@@ -72,6 +72,11 @@ impl PageStore {
     /// On error the temporary file is removed.
     pub fn write_page(&self, header: &PageHeader, payload: &[u8]) -> Result<PathBuf> {
         header.validate()?;
+        if header.payload_len != payload.len() as u64 {
+            return Err(ProveKvError::CorruptPayload(
+                "payload length mismatch".into(),
+            ));
+        }
 
         // Verify the header's payload digest matches the actual payload.
         let actual_digest = page_format::compute_payload_digest(payload);
@@ -162,9 +167,22 @@ impl PageStore {
             });
         }
 
-        // Read payload.
+        // Compare the declared payload against the actual file size before
+        // allocating. V1 writers historically calculate header_len before
+        // their final serialization; use the observed delimiter instead.
+        let expected_file_len = header_buf.len() as u64 + 1 + header.payload_len;
+        if file_len != expected_file_len {
+            return Err(ProveKvError::CorruptPayload(
+                "page file length does not match header and payload".into(),
+            ));
+        }
+
+        // Read payload, then verify end-of-file (including growth after the
+        // metadata check). This is not a substitute for writer coordination.
         let mut payload = Vec::with_capacity(header.payload_len as usize);
-        reader.take(header.payload_len).read_to_end(&mut payload)?;
+        (&mut reader)
+            .take(header.payload_len)
+            .read_to_end(&mut payload)?;
 
         if payload.len() as u64 != header.payload_len {
             return Err(ProveKvError::CorruptPayload(format!(
@@ -172,6 +190,12 @@ impl PageStore {
                 header.payload_len,
                 payload.len()
             )));
+        }
+
+        if reader.read(&mut [0u8; 1])? != 0 {
+            return Err(ProveKvError::CorruptPayload(
+                "unexpected bytes after payload".into(),
+            ));
         }
 
         // Verify payload digest.
@@ -357,6 +381,71 @@ mod tests {
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(len - 10).unwrap();
 
+        assert!(store.read_page(&header.payload_digest).is_err());
+    }
+
+    #[test]
+    fn read_rejects_metadata_mutation_with_unchanged_payload() {
+        let (store, _dir) = temp_store();
+        let payload = [42u8; 4];
+        let mut header = build_page_header(
+            "full_attn_k",
+            &[1],
+            "float32",
+            b'l',
+            "sha256:model",
+            "sha256:layout",
+            0,
+            1,
+            "raw_exact",
+            &payload,
+        )
+        .unwrap();
+        let path = store.write_page(&header, &payload).unwrap();
+
+        header.component_kind = "full_attn_v".into();
+        let mut raw = serde_json::to_vec(&header).unwrap();
+        raw.push(b'\n');
+        raw.extend_from_slice(&payload);
+        fs::write(path, raw).unwrap();
+
+        assert!(matches!(
+            store.read_page(&header.payload_digest),
+            Err(ProveKvError::DigestMismatch { .. })
+        ));
+        assert!(store.write_page(&header, &payload).is_err());
+    }
+
+    #[test]
+    fn read_rejects_trailing_bytes_and_write_rejects_wrong_length() {
+        let (store, _dir) = temp_store();
+        let payload = [42u8; 4];
+        let mut header = build_page_header(
+            "full_attn_k",
+            &[1],
+            "float32",
+            b'l',
+            "sha256:model",
+            "sha256:layout",
+            0,
+            1,
+            "raw_exact",
+            &payload,
+        )
+        .unwrap();
+        let path = store.write_page(&header, &payload).unwrap();
+        let valid_bytes = fs::read(&path).unwrap();
+
+        // Even a self-consistent checksum cannot make the wrong length valid.
+        header.payload_len += 1;
+        header.header_digest = page_format::compute_header_digest(&header);
+        assert!(header.validate().is_ok());
+        assert!(store.write_page(&header, &payload).is_err());
+        assert_eq!(fs::read(&path).unwrap(), valid_bytes);
+
+        let mut extended_bytes = valid_bytes;
+        extended_bytes.push(0);
+        fs::write(path, extended_bytes).unwrap();
         assert!(store.read_page(&header.payload_digest).is_err());
     }
 
